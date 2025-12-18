@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Adventure Finder: 2-Hour Escape</title>
+    
+    <script src="https://api.mapbox.com/mapbox-gl-js/v2.15.0/mapbox-gl.js"></script>
+    <link href="https://api.mapbox.com/mapbox-gl-js/v2.15.0/mapbox-gl.css" rel="stylesheet">
+    <script src='https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-traffic/v1.0.2/mapbox-gl-traffic.js'></script>
+    <link href='https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-traffic/v1.0.2/mapbox-gl-traffic.css' rel='stylesheet' />
+    
+    <script src="https://cdn.jsdelivr.net/npm/@turf/turf@6/turf.min.js"></script>
+    <script src="https://maps.googleapis.com/maps/api/js?key=YOUR_GOOGLE_KEY&libraries=places"></script>
+    
+    <style>
+        :root { --primary: #ff5a5f; --secondary: #4A90E2; --success: #28a745; --dark: #333; }
+        body { margin: 0; padding: 0; font-family: -apple-system, system-ui, sans-serif; overflow: hidden; background: #f8f9fa; }
+        #map { position: absolute; top: 0; bottom: 0; width: 100%; }
+        
+        .ui-panel {
+            position: absolute; top: 20px; left: 20px; width: 360px;
+            background: white; padding: 20px; border-radius: 16px;
+            z-index: 10; box-shadow: 0 8px 30px rgba(0,0,0,0.2);
+            display: flex; flex-direction: column; max-height: 85vh;
+        }
+
+        .category-grid { display: flex; gap: 6px; flex-wrap: wrap; margin: 15px 0; }
+        .cat-btn {
+            background: #f4f4f4; border: 1px solid #ddd; padding: 8px 10px;
+            border-radius: 20px; font-size: 12px; cursor: pointer; transition: 0.2s;
+        }
+        .cat-btn.active { background: var(--primary); color: white; border-color: var(--primary); }
+
+        .tabs { display: flex; border-bottom: 2px solid #eee; margin-bottom: 10px; }
+        .tab-btn { flex: 1; padding: 10px; border: none; background: none; cursor: pointer; font-weight: bold; color: #888; }
+        .tab-btn.active { color: var(--primary); border-bottom: 2px solid var(--primary); }
+
+        #list-container { overflow-y: auto; flex-grow: 1; }
+        .place-card { padding: 15px 0; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: flex-start; }
+        .place-info b { display: block; color: var(--dark); font-size: 15px; margin-bottom: 3px; }
+        .place-info span { font-size: 12px; color: #777; display: block; margin-bottom: 8px; }
+        
+        .link-group { display: flex; gap: 12px; }
+        .link-group a { font-size: 11px; text-decoration: none; font-weight: bold; text-transform: uppercase; }
+        
+        .status-msg { font-size: 12px; color: var(--secondary); margin-bottom: 10px; font-weight: bold; display: none; }
+        #instructions ol { padding-left: 18px; font-size: 13px; }
+        #instructions li { margin-bottom: 10px; color: #555; }
+    </style>
+</head>
+<body>
+
+<div class="ui-panel">
+    <h2 style="margin:0;">Adventure Finder</h2>
+    <div class="category-grid">
+        <button class="cat-btn" onclick="startSearch('museum', this)">🏛️ Museums</button>
+        <button class="cat-btn" onclick="startSearch('park', this)">🌳 Parks</button>
+        <button class="cat-btn" onclick="startSearch('winery', this)">🍷 Wineries</button>
+        <button class="cat-btn" onclick="startSearch('aquarium', this)">🐟 Aquariums</button>
+    </div>
+
+    <div id="status" class="status-msg"></div>
+
+    <div class="tabs">
+        <button id="tab-nearby" class="tab-btn active" onclick="switchTab('nearby')">Nearby</button>
+        <button id="tab-favs" class="tab-btn" onclick="switchTab('favs')">⭐ Saved</button>
+    </div>
+
+    <div id="list-container">
+        <div id="results-list"></div>
+        <div id="favorites-list" style="display:none"></div>
+        <div id="directions-list" style="display:none">
+            <button class="cat-btn" onclick="switchTab('nearby')" style="width:100%; margin-bottom:10px;">← Back to Results</button>
+            <div id="instructions"></div>
+        </div>
+    </div>
+</div>
+
+<div id="map"></div>
+
+<script>
+    mapboxgl.accessToken = 'YOUR_MAPBOX_TOKEN';
+    
+    const map = new mapboxgl.Map({
+        container: 'map',
+        style: 'mapbox://styles/mapbox/streets-v12',
+        center: [-98, 38], zoom: 3
+    });
+
+    map.addControl(new MapboxTraffic());
+
+    let googleService = new google.maps.places.PlacesService(document.createElement('div'));
+    let isoPolygon = null;
+    let markers = [];
+
+    // On Load: Render Favs and check for Shared Links
+    document.addEventListener('DOMContentLoaded', () => {
+        renderFavs();
+        const params = new URLSearchParams(window.location.search);
+        if (params.has('lat')) {
+            const lat = parseFloat(params.get('lat'));
+            const lng = parseFloat(params.get('lng'));
+            const name = params.get('name');
+            map.on('load', () => {
+                map.flyTo({ center: [lng, lat], zoom: 12 });
+                new mapboxgl.Marker({ color: 'gold' }).setLngLat([lng, lat]).setPopup(new mapboxgl.Popup().setHTML(`<b>Shared: ${name}</b>`)).addTo(map).togglePopup();
+            });
+        }
+    });
+
+    async function startSearch(category, btn) {
+        document.querySelectorAll('.cat-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        const status = document.getElementById('status');
+        status.style.display = 'block';
+        status.innerText = "Finding your location...";
+
+        navigator.geolocation.getCurrentPosition(async (pos) => {
+            const { longitude: lng, latitude: lat } = pos.coords;
+            map.flyTo({ center: [lng, lat], zoom: 9 });
+
+            status.innerText = "Mapping 2-hour drive zone...";
+            const resp = await fetch(`https://api.mapbox.com/isochrone/v1/mapbox/driving/${lng},${lat}?contours_minutes=60&polygons=true&access_token=${mapboxgl.accessToken}`);
+            const data = await resp.json();
+            isoPolygon = data.features[0];
+
+            if (map.getLayer('iso-layer')) map.getSource('iso-source').setData(data);
+            else {
+                map.addSource('iso-source', { type: 'geojson', data: data });
+                map.addLayer({ id: 'iso-layer', type: 'fill', source: 'iso-source', paint: { 'fill-color': '#4A90E2', 'fill-opacity': 0.15 } });
+            }
+
+            status.innerText = `Searching for ${category}s...`;
+            googleService.nearbySearch({ location: new google.maps.LatLng(lat, lng), radius: '50000', type: [category] }, (results, code) => {
+                if (code === google.maps.places.PlacesServiceStatus.OK) renderResults(results);
+                status.style.display = 'none';
+            });
+        });
+    }
+
+    function renderResults(places) {
+        const list = document.getElementById('results-list');
+        list.innerHTML = '';
+        markers.forEach(m => m.remove());
+        markers = [];
+
+        places.forEach(place => {
+            const pt = turf.point([place.geometry.location.lng(), place.geometry.location.lat()]);
+            if (turf.booleanPointInPolygon(pt, isoPolygon)) {
+                const m = new mapboxgl.Marker({ color: '#ff5a5f' }).setLngLat([place.geometry.location.lng(), place.geometry.location.lat()]).addTo(map);
+                markers.push(m);
+
+                const div = document.createElement('div');
+                div.className = 'place-card';
+                div.innerHTML = `
+                    <div class="place-info">
+                        <b>${place.name}</b>
+                        <span>${place.vicinity}</span>
+                        <div class="link-group">
+                            <a href="#" style="color:var(--secondary)" onclick="getDirections(${place.geometry.location.lng()}, ${place.geometry.location.lat()})">🚗 Route</a>
+                            <a href="#" style="color:var(--success)" onclick="shareTrip('${place.name.replace(/'/g, "\\'")}', ${place.geometry.location.lat()}, ${place.geometry.location.lng()})">🔗 Share</a>
+                        </div>
+                    </div>
+                    <button class="cat-btn" onclick="toggleFav('${place.place_id}', '${place.name.replace(/'/g, "\\'")}', ${place.geometry.location.lat()}, ${place.geometry.location.lng()})">⭐</button>
+                `;
+                list.appendChild(div);
+            }
+        });
+    }
+
+    async function getDirections(dLng, dLat) {
+        navigator.geolocation.getCurrentPosition(async (pos) => {
+            const s = [pos.coords.longitude, pos.coords.latitude];
+            const query = await fetch(`https://api.mapbox.com/directions/v5/mapbox/driving-traffic/${s[0]},${s[1]};${dLng},${dLat}?steps=true&geometries=geojson&access_token=${mapboxgl.accessToken}`);
+            const data = (await query.json()).routes[0];
+
+            if (map.getSource('route')) map.getSource('route').setData({ type: 'Feature', geometry: data.geometry });
+            else {
+                map.addSource('route', { type: 'geojson', data: { type: 'Feature', geometry: data.geometry } });
+                map.addLayer({ id: 'route', type: 'line', source: 'route', paint: { 'line-color': '#4A90E2', 'line-width': 5 } });
+            }
+
+            document.getElementById('instructions').innerHTML = `<h4>ETA: ${Math.floor(data.duration/60)} mins</h4><ol>` + 
+                data.legs[0].steps.map(s => `<li>${s.maneuver.instruction}</li>`).join('') + `</ol>`;
+            switchTab('directions');
+            map.fitBounds(data.geometry.coordinates.reduce((acc, coord) => acc.extend(coord), new mapboxgl.LngLatBounds()), { padding: 50 });
+        });
+    }
+
+    function shareTrip(name, lat, lng) {
+        const url = `${window.location.origin}${window.location.pathname}?name=${encodeURIComponent(name)}&lat=${lat}&lng=${lng}`;
+        if (navigator.share) navigator.share({ title: `Adventure: ${name}`, url });
+        else prompt("Copy link:", url);
+    }
+
+    function toggleFav(id, name, lat, lng) {
+        let favs = JSON.parse(localStorage.getItem('adv_favs') || '[]');
+        const idx = favs.findIndex(f => f.id === id);
+        if (idx > -1) favs.splice(idx, 1);
+        else favs.push({ id, name, lat, lng });
+        localStorage.setItem('adv_favs', JSON.stringify(favs));
+        renderFavs();
+    }
+
+    function renderFavs() {
+        const list = document.getElementById('favorites-list');
+        const favs = JSON.parse(localStorage.getItem('adv_favs') || '[]');
+        list.innerHTML = favs.length ? '' : '<p style="text-align:center; color:#999; margin-top:20px;">No saved spots.</p>';
+        favs.forEach(f => {
+            const div = document.createElement('div');
+            div.className = 'place-card';
+            div.innerHTML = `<div class="place-info" onclick="map.flyTo({center:[${f.lng},${f.lat}], zoom:14})" style="cursor:pointer"><b>${f.name}</b></div><button class="cat-btn" onclick="toggleFav('${f.id}')">✕</button>`;
+            list.appendChild(div);
+        });
+    }
+
+    function switchTab(tab) {
+        document.getElementById('results-list').style.display = tab === 'nearby' ? 'block' : 'none';
+        document.getElementById('favorites-list').style.display = tab === 'favs' ? 'block' : 'none';
+        document.getElementById('directions-list').style.display = tab === 'directions' ? 'block' : 'none';
+        document.getElementById('tab-nearby').className = tab === 'nearby' ? 'tab-btn active' : 'tab-btn';
+        document.getElementById('tab-favs').className = tab === 'favs' ? 'tab-btn active' : 'tab-btn';
+    }
+</script>
+</body>
+</html>
